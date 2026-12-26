@@ -1,0 +1,105 @@
+name: Dither build
+
+# Builds the official Jellyfin Android app with the dither patch (dither/) and publishes the APK as a release,
+# for Obtainium. Runs daily (new upstream release -> new build), on changes to dither/, or by hand.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  push:
+    branches: [master]
+    paths: ["dither/**", ".github/workflows/dither.yml"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag (empty = latest release)"
+        required: false
+      force:
+        description: "Rebuild even if this release exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dither
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          path: fork
+          fetch-depth: 0
+
+      - name: Pick upstream release
+        id: pick
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          [ -n "$TAG" ] || TAG=$(gh release view --repo jellyfin/jellyfin-android --json tagName -q .tagName)
+          REV=$(git -C fork log -1 --format=%cd --date=format:%Y%m%d -- dither)
+          REL="${TAG}-dither.${REV}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "rel=$REL" >> "$GITHUB_OUTPUT"
+          if gh release view "$REL" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ github.event.inputs.force }}" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "$REL already published"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"; echo "building $REL"
+          fi
+
+      - name: Checkout upstream
+        if: steps.pick.outputs.skip == 'false'
+        uses: actions/checkout@v4
+        with:
+          repository: jellyfin/jellyfin-android
+          ref: ${{ steps.pick.outputs.tag }}
+          path: src
+
+      - name: Apply dither patch
+        if: steps.pick.outputs.skip == 'false'
+        run: python3 fork/dither/apply.py src
+
+      - name: Setup Java
+        if: steps.pick.outputs.skip == 'false'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        if: steps.pick.outputs.skip == 'false'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build signed APK
+        if: steps.pick.outputs.skip == 'false'
+        working-directory: src
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Secrets KEYSTORE_B64 and KEYSTORE_PASSWORD are missing (Settings > Secrets and variables > Actions)"; exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/keystore.jks"
+          export KEYSTORE_FILE="$RUNNER_TEMP/keystore.jks" SIGNING_KEY_ALIAS=dither SIGNING_KEY_PASSWORD="$KEYSTORE_PASSWORD"
+          export JELLYFIN_VERSION="${{ steps.pick.outputs.tag }}"; JELLYFIN_VERSION="${JELLYFIN_VERSION#v}"
+          ./gradlew --no-daemon assembleProprietaryRelease
+          rm -f "$RUNNER_TEMP/keystore.jks"
+          mkdir -p ../out
+          cp app/build/outputs/apk/proprietary/release/*.apk "../out/jellyfin-dither-${{ steps.pick.outputs.rel }}.apk"
+
+      - name: Publish release
+        if: steps.pick.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          REL="${{ steps.pick.outputs.rel }}"
+          gh release delete "$REL" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$REL" out/*.apk --repo "$GITHUB_REPOSITORY" --target master \
+            --title "Jellyfin Dither $REL" \
+            --notes "Official Jellyfin Android ${{ steps.pick.outputs.tag }} + dithered output for 10-bit SDR video. Package org.jellyfin.mobile.dither (installs next to the official app)."
