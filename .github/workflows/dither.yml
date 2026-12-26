@@ -85,7 +85,14 @@ jobs:
           if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
             echo "::error::Secrets KEYSTORE_B64 and KEYSTORE_PASSWORD are missing (Settings > Secrets and variables > Actions)"; exit 1
           fi
-          echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/keystore.jks"
+          echo "::notice::secret lengths: KEYSTORE_B64=${#KEYSTORE_B64} KEYSTORE_PASSWORD=${#KEYSTORE_PASSWORD} (expected 5708 and 28)"
+          if ! printf '%s' "$KEYSTORE_B64" | tr -d ' \r\n\t' | base64 --decode > "$RUNNER_TEMP/keystore.jks" 2>/dev/null; then
+            echo "::error::KEYSTORE_B64 is not valid base64 (copy the whole single line of keystore.b64)"; exit 1
+          fi
+          if ! keytool -list -keystore "$RUNNER_TEMP/keystore.jks" -storepass "$KEYSTORE_PASSWORD" -alias dither >/dev/null 2>&1; then
+            echo "::error::keystore cannot be opened with KEYSTORE_PASSWORD (wrong password or truncated keystore)"; exit 1
+          fi
+          echo "::notice::keystore OK, starting Gradle"
           export KEYSTORE_FILE="$RUNNER_TEMP/keystore.jks" SIGNING_KEY_ALIAS=dither SIGNING_KEY_PASSWORD="$KEYSTORE_PASSWORD"
           export JELLYFIN_VERSION="${{ steps.pick.outputs.tag }}"; JELLYFIN_VERSION="${JELLYFIN_VERSION#v}"
           set -o pipefail
